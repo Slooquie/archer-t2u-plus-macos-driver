@@ -250,6 +250,10 @@ extension RTL8821AU {
         try write16(C.R92C_BCN_INTERVAL(0), beaconInterval)
         try write16(C.R92C_RXFLTMAP1, 1 << UInt16(0x8))     // BAR control frames
         try write16(C.R92C_RXFLTMAP2, 0xffff)               // all data frames
+        // Only data frames and beacons from our BSSID from now on (as rtwn does once associated): frames of
+        // neighbouring networks no longer reach the host, which saves USB bandwidth and work in the RX path.
+        rcr |= C.R92C_RCR_CBSSID_DATA | C.R92C_RCR_CBSSID_BCN
+        try write32(C.R92C_RCR, rcr)
         try write8(C.R92C_TXPAUSE, 0)
         try setMediaStatus(macid: 0, associated: true)      // the AP is node 0 in the firmware's table
     }

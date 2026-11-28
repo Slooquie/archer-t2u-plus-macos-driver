@@ -80,6 +80,31 @@ enum AggregationVerdicts {
     static func record(_ kept: Bool, for bssid: String) { lock.lock(); verdicts[bssid] = kept; lock.unlock() }
 }
 
+/// The address of the last lease on each network (by SSID) since the service started. A reconnect asks for it again
+/// (DHCP INIT-REBOOT), which is quicker than discovery and keeps the address when the server agrees.
+enum LeaseMemory {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var addresses: [String: String] = [:]     // guarded by `lock`
+    static func address(for ssid: String) -> String? { lock.lock(); defer { lock.unlock() }; return addresses[ssid] }
+    static func record(_ address: String, for ssid: String) { lock.lock(); addresses[ssid] = address; lock.unlock() }
+}
+
+/// The utun of a connection that lost its link, handed to the next attempt. If that attempt gets the same lease
+/// back it keeps using the interface, so its name stays the same and connections bound to its address survive the
+/// reconnect. Otherwise the next attempt drops it and the interface goes away. While the link is down the default
+/// routes and the host route to the router are removed, so normal traffic falls back to the Mac's own network in
+/// the meantime. The address stays, so sockets bound to it are not aborted.
+final class HeldTunnel {
+    let tunnel: Tunnel
+    let ssid: String, address: String, peer: String, netmask: String
+    init(tunnel: Tunnel, ssid: String, address: String, peer: String, netmask: String) {
+        self.tunnel = tunnel; self.ssid = ssid; self.address = address; self.peer = peer; self.netmask = netmask
+    }
+    func matches(ssid: String, address: String, peer: String, netmask: String) -> Bool {
+        self.ssid == ssid && self.address == address && self.peer == peer && self.netmask == netmask
+    }
+}
+
 // MARK: - Waking the tunnel reader
 
 /// Session.runTunnel starts a reader thread that blocks in read() on the utun descriptor and keeps the
@@ -126,6 +151,8 @@ struct AttemptOutcome {
     var interrupted = false
     /// The handshake failed in the way a wrong passphrase does. The network is not retried until the user joins again.
     var credentialsRejected = false
+    /// After a lost link: the tunnel, kept for the next attempt (see HeldTunnel).
+    var keptTunnel: HeldTunnel?
 }
 
 /// Everything an attempt needs to know about the network it should join.
@@ -157,6 +184,9 @@ final class ConnectionAttempt {
     private let state: ControlState?
     private let store: NetworkStore?
     private let over = AtomicFlag()          // set when this attempt is over, ends the tunnel reader
+    private var inherited: HeldTunnel?       // the previous attempt's tunnel, if its link was lost
+    private var keptTunnel: HeldTunnel?
+    private var tunnelAddress = "", tunnelNetmask = ""
 
     private var chip: RTL8821AU?
     private var station: Station?
@@ -171,7 +201,9 @@ final class ConnectionAttempt {
     private var bridgeStarted = false
     private var hadChip = false
 
-    init(target: NetworkTarget, firmware: [UInt8], stop: AttemptStop, number: Int, state: ControlState?, store: NetworkStore?) {
+    init(target: NetworkTarget, firmware: [UInt8], stop: AttemptStop, number: Int, state: ControlState?, store: NetworkStore?,
+         inherited: HeldTunnel? = nil) {
+        self.inherited = inherited
         self.target = target
         self.firmware = firmware
         self.stop = stop
@@ -206,9 +238,11 @@ final class ConnectionAttempt {
         case .failed: log("attempt \(number) failed: \(outcome.detail)")
         case .linkLost: log("link lost after \(Int(outcome.connectedFor ?? 0)) s: \(outcome.detail)")
         }
-        let problems = teardown()
+        let problems = teardown(keepTunnel: outcome.kind == .linkLost && !stop.isSet)
         for p in problems { log("warning: \(p)") }
         outcome.teardownIncomplete = !problems.isEmpty
+        outcome.keptTunnel = keptTunnel
+        keptTunnel = nil
         return outcome
     }
 
@@ -251,7 +285,10 @@ final class ConnectionAttempt {
         log("WPA2 handshake complete, the link is encrypted")
         try checkStop()
 
-        let lease = try session.dhcp()
+        let previous = LeaseMemory.address(for: target.ssid)
+        if let previous { log("asking the DHCP server for the previous address \(previous) again") }
+        let lease = try session.dhcp(previousAddress: previous) { [stop] in stop.isSet }
+        LeaseMemory.record(lease.address, for: target.ssid)
         log("DHCP lease: address \(lease.address)/\(lease.subnetMask), gateway \(lease.router ?? "none"), dns \(lease.dns.isEmpty ? "none" : lease.dns.joined(separator: ",")) (lease \(lease.leaseSeconds) s). DNS servers are not changed on this Mac")
         guard let router = lease.router else {
             throw ServiceError("The DHCP lease has no gateway, so there is nothing to bridge to. Check the router.")
@@ -274,12 +311,36 @@ final class ConnectionAttempt {
         }
         try checkStop()
 
-        let tun = try Tunnel()
+        let tun: Tunnel
+        let reused: Bool
+        if let held = inherited, held.matches(ssid: target.ssid, address: lease.address, peer: router, netmask: lease.subnetMask) {
+            tun = held.tunnel
+            reused = true
+            log("same lease as before the link was lost: keeping tunnel \(tun.name)")
+        } else {
+            if let held = inherited { log("the lease changed, closing tunnel \(held.tunnel.name)") }
+            inherited = nil
+            tun = try Tunnel()
+            reused = false
+        }
+        inherited = nil
         tunnel = tun
         weakTunnel = tun
         tunnelName = tun.name
         tunnelPeer = router
-        try tun.configure(address: lease.address, peer: router, netmask: lease.subnetMask, mtu: Self.mtu)
+        tunnelAddress = lease.address
+        tunnelNetmask = lease.subnetMask
+        if reused {
+            // The address never left the interface; only the route to the router has to come back. Running ifconfig
+            // again would briefly remove the address, which is what keeping the interface is meant to avoid.
+            do { try tun.restorePeerRoute(router) }
+            catch {
+                log("note: could not restore the route to \(router) on \(tun.name), configuring it again: \(error)")
+                try tun.configure(address: lease.address, peer: router, netmask: lease.subnetMask, mtu: Self.mtu)
+            }
+        } else {
+            try tun.configure(address: lease.address, peer: router, netmask: lease.subnetMask, mtu: Self.mtu)
+        }
         log(LogTail.tunnelUpLine(name: tun.name, address: lease.address, peer: router, netmask: lease.subnetMask, mtu: Self.mtu))
         state?.markConnected(ControlState.ConnectedInfo(ssid: target.ssid, bssid: ap.bssidString, channel: station.channel,
                                                         band: station.channel <= 14 ? "2.4 GHz" : "5 GHz", address: lease.address,
@@ -287,9 +348,11 @@ final class ConnectionAttempt {
                              signal: { [weak session] in session?.signalDBm })
         store?.setLastChannel(target.ssid, station.channel)
         // Lets programs that bind to the interface (curl --interface) reach the internet. It disappears
-        // together with the interface.
-        do { try tun.addScopedDefaultRoute(gateway: router) }
-        catch { log("note: could not add the interface-scoped default route: \(error)") }
+        // together with the interface; a kept interface still has it.
+        if !reused {
+            do { try tun.addScopedDefaultRoute(gateway: router) }
+            catch { log("note: could not add the interface-scoped default route: \(error)") }
+        }
 
         if target.defaultRoute {
             let manager = try RouteManager(interface: tun.name, runner: Self.routeRunner(), log: DaemonLog.write)
@@ -333,15 +396,33 @@ final class ConnectionAttempt {
 
     /// Undo everything, in this order: routes (traffic falls back to the normal path at once), tunnel,
     /// goodbye to the access point, chip. Safe after a partial attempt. Returns what could not be undone.
-    private func teardown() -> [String] {
+    /// With `keepTunnel` (the link was lost) a bridged tunnel is handed back in `keptTunnel` instead of being closed.
+    private func teardown(keepTunnel: Bool) -> [String] {
         over.set()
         var problems: [String] = []
+        if let held = inherited {                    // never got as far as the tunnel: the old one goes now
+            inherited = nil
+            log("tunnel \(held.tunnel.name) closed")
+        }
 
         if let routes {
             if routes.remove() { log("default routes removed") } else { problems.append("the default routes could not be removed") }
         }
 
-        if tunnel != nil {
+        var kept = false
+        if keepTunnel, bridgeStarted, let tunnel {
+            // runTunnel has stopped its reader before returning, so nothing but the next attempt will use it.
+            do {
+                try tunnel.removePeerRoute(tunnelPeer)
+                keptTunnel = HeldTunnel(tunnel: tunnel, ssid: target.ssid, address: tunnelAddress, peer: tunnelPeer, netmask: tunnelNetmask)
+                self.tunnel = nil
+                kept = true
+                log("keeping tunnel \(tunnelName) for the reconnect (route to \(tunnelPeer) withdrawn until then)")
+            } catch {
+                log("note: could not withdraw the route to \(tunnelPeer) from \(tunnelName), closing it instead: \(error)")
+            }
+        }
+        if !kept, tunnel != nil {
             let name = tunnelName
             tunnel = nil
             if bridgeStarted {
@@ -437,6 +518,8 @@ final class Supervisor {
     private(set) var exitedBecauseNoDongle = false
     private var attemptNumber = 0
     private var lastLinkLostSSID: String?
+    /// The tunnel of the last attempt, if its link was lost. Only the next attempt to the same network may use it.
+    private var heldTunnel: HeldTunnel?
 
     init(store: NetworkStore, state: ControlState, firmware: [UInt8], defaultRoute: Bool, stop: StopSignal) {
         self.store = store; self.state = state; self.firmware = firmware; self.defaultRoute = defaultRoute; self.stop = stop
@@ -530,15 +613,18 @@ final class Supervisor {
     func run() -> Int32 {
         var backoff = BackoffPolicy()
         while !stop.isSet {
-            if state.isPaused { state.waitForWork(seconds: 1); continue }       // keep off the dongle entirely
+            if state.isPaused { heldTunnel = nil; state.waitForWork(seconds: 1); continue }       // keep off the dongle entirely
+            if heldTunnel != nil && !RTL8821AU.isPresent() { heldTunnel = nil }
             guard waitForDongle() else { break }
             if state.isPaused { continue }
             // A scan request goes first: it ended the connection on purpose, and the radio is needed for it.
             if state.scanWanted && !state.hasJoinPending {
+                heldTunnel = nil
                 if !runScan() { log("scan teardown was incomplete, exiting so that launchd starts a clean process"); return Self.exitTempFail }
                 continue
             }
             guard let target = chooseTarget() else {
+                heldTunnel = nil
                 if scanDue() {
                     if !runScan() { log("scan teardown was incomplete, exiting so that launchd starts a clean process"); return Self.exitTempFail }
                 } else {
@@ -549,8 +635,12 @@ final class Supervisor {
             attemptNumber += 1
             let attemptStop = AttemptStop(global: stop)
             state.attemptStarted(ssid: target.ssid, reconnecting: lastLinkLostSSID == target.ssid, interrupt: attemptStop.interrupt)
-            let outcome = ConnectionAttempt(target: target, firmware: firmware, stop: attemptStop, number: attemptNumber,
-                                            state: state, store: store).run()
+            if heldTunnel?.ssid != target.ssid { heldTunnel = nil }
+            let attempt = ConnectionAttempt(target: target, firmware: firmware, stop: attemptStop, number: attemptNumber,
+                                            state: state, store: store, inherited: heldTunnel)
+            heldTunnel = nil                         // the attempt owns it now, and drops it if it cannot use it
+            let outcome = attempt.run()
+            heldTunnel = outcome.keptTunnel
             var message: String?
             switch outcome.kind {
             case .failed: message = outcome.credentialsRejected ? "Could not join \(target.ssid): the password was not accepted (wrong password?)" : "Could not connect to \(target.ssid): \(outcome.detail)"

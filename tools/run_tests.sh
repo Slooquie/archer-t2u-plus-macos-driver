@@ -41,7 +41,7 @@ suite wpa2        wpa2_tests.swift        $S/WPA2.swift $S/CCMP.swift
 suite tkip        tkip_tests.swift        $S/TKIP.swift
 suite hostnet     hostnet_tests.swift     $S/HostNet.swift
 suite ratecontrol ratecontrol_tests.swift $S/RateControl.swift
-suite frames      frames_tests.swift      $S/Frames.swift $S/Dot11.swift
+suite frames      frames_tests.swift      $S/Frames.swift $S/Dot11.swift $S/DataFrames.swift
 
 if swiftc -O -swift-version 5 -parse-as-library -o "$TMP/service" Sources/rtlctl/ServiceModel.swift \
         Sources/rtlctl/Routes.swift Sources/rtlctl/CommandRunner.swift tools/tests/service_tests.swift 2>"$TMP/service.err"; then

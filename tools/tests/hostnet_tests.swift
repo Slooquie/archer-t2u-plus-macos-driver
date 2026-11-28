@@ -937,6 +937,45 @@ test("startDHCP restarts: drops the lease, calls onLeaseLost, clears ARP state")
     check(w.net.dhcpState == .selecting, "selecting")
 }
 
+test("INIT-REBOOT: broadcast REQUEST for the previous address, ACK binds without discovery") {
+    let w = World()
+    let out = w.net.startDHCP(now: 10, previousAddress: IPv4Address(bytes: clientIP))
+    check(w.net.dhcpState == .rebooting, "rebooting")
+    guard out.count == 1, let r = decodeDHCPFrame(out[0]) else { check(false, "one REQUEST"); return }
+    check(r.dhcp.messageType == 3, "REQUEST")
+    check(r.eth.dst == bcastMAC && r.ip.dst == bcastIP && r.ip.src == zeroIP, "broadcast from 0.0.0.0")
+    check(Array(r.dhcp.raw[12..<16]) == zeroIP, "ciaddr is zero (RFC 2131 table 5)")
+    check(r.dhcp.options[50] == clientIP, "requested address is the previous one")
+    check(r.dhcp.options[54] == nil, "no server identifier")
+    w.run(out, now: 10)
+    check(w.net.dhcpState == .bound && w.net.lease?.address == IPv4Address(bytes: clientIP), "bound to the previous address")
+    check(!w.sentKinds().contains("dhcp-1"), "no DISCOVER: \(w.sentKinds())")
+    check(w.leases.count == 1, "onLease called")
+}
+
+test("INIT-REBOOT: a NAK (address no longer valid) falls back to discovery") {
+    let w = World()
+    w.run(w.net.startDHCP(now: 0, previousAddress: IPv4Address(bytes: farIP)), now: 0)
+    let kinds = w.sentKinds()
+    check(kinds.first == "dhcp-3" && kinds.contains("dhcp-1"), "REQUEST, NAK, then DISCOVER: \(kinds)")
+    check(w.net.lease?.address == IPv4Address(bytes: clientIP), "fresh lease from discovery")
+}
+
+test("INIT-REBOOT: silence falls back to discovery after two requests") {
+    let w = World()
+    w.server.dropAll = true
+    let first = w.net.startDHCP(now: 0, previousAddress: IPv4Address(bytes: clientIP))
+    check(first.count == 1 && classify(first[0]) == "dhcp-3", "REQUEST at 0")
+    check(w.net.tick(now: 1.49).isEmpty, "quiet before 1.5 s")
+    let second = w.net.tick(now: 1.5)
+    check(second.count == 1 && classify(second[0]) == "dhcp-3", "REQUEST again at 1.5 s")
+    check(w.net.tick(now: 2.99).isEmpty, "quiet before 3 s")
+    let third = w.net.tick(now: 3)
+    check(third.count == 1 && classify(third[0]) == "dhcp-1" && w.net.dhcpState == .selecting, "DISCOVER at 3 s")
+    let late = w.net.startDHCP(now: 4, previousAddress: IPv4Address(bytes: zeroIP))
+    check(late.count == 1 && classify(late[0]) == "dhcp-1", "an unusable previous address means plain discovery")
+}
+
 // MARK: - Tests: renewal, rebinding, expiry
 
 test("renewal at T1: unicast REQUEST to the server, resolved through ARP") {

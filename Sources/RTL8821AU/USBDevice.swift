@@ -157,6 +157,14 @@ public final class USBPipe {
         }
     }
 
+    /// Wait (up to `timeout`) until a write can be queued without blocking, without taking the slot. Lets a caller
+    /// wait for the USB queue before it takes its own lock, so other threads are not held up behind a full queue.
+    public func waitForRoom(timeout: TimeInterval = 2.0) {
+        let end = Date().addingTimeInterval(timeout)
+        cond.lock(); defer { cond.unlock() }
+        while queued >= Self.maxQueued && Date() < end { _ = cond.wait(until: end) }
+    }
+
     /// Wait until every queued write has completed (or `timeout` passes). Returns true if the queue is empty.
     @discardableResult
     public func drain(timeout: TimeInterval = 2.0) -> Bool {

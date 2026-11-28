@@ -1,7 +1,7 @@
 // Software AES-CCM and CCMP (IEEE 802.11-2020 12.5.3) for protected 802.11 data frames.
 //
-// CommonCrypto only provides AES blocks here (ECB mode). CCM itself (CBC-MAC plus CTR) is
-// implemented below, with 8 byte MIC and 2 byte length field as CCMP requires.
+// CommonCrypto provides AES-CBC for the MAC and AES-ECB for the counter keystream.
+// CCM uses an 8 byte MIC and 2 byte length field as CCMP requires.
 // Everything is stateless and thread safe. Replay checking (PN must increase) is left to the caller.
 import Foundation
 import CommonCrypto
@@ -67,12 +67,18 @@ enum CCMP {
                         micLength: Int = CCMP.micLength) -> [UInt8]? {
         guard parametersValid(nonce: nonce, aad: aad, messageLength: plaintext.count, micLength: micLength),
               let aes = AESECB(key: key, encrypt: true),
-              let tag = cbcMAC(aes: aes, nonce: nonce, aad: aad, message: plaintext, micLength: micLength),
+              let tag = cbcMAC(key: key, nonce: nonce, aad: aad, message: plaintext, micLength: micLength),
               let keystream = counterKeystream(aes: aes, nonce: nonce, blocks: blockCount(plaintext.count) + 1)
         else { return nil }
         var out = [UInt8](repeating: 0, count: plaintext.count + micLength)
-        for i in 0..<plaintext.count { out[i] = plaintext[i] ^ keystream[16 + i] }
-        for i in 0..<micLength { out[plaintext.count + i] = tag[i] ^ keystream[i] }
+        out.withUnsafeMutableBufferPointer { out in
+            keystream.withUnsafeBufferPointer { keystream in
+                plaintext.withUnsafeBufferPointer { plaintext in
+                    for i in 0..<plaintext.count { out[i] = plaintext[i] ^ keystream[16 + i] }
+                }
+                for i in 0..<micLength { out[plaintext.count + i] = tag[i] ^ keystream[i] }
+            }
+        }
         return out
     }
 
@@ -87,8 +93,14 @@ enum CCMP {
               let keystream = counterKeystream(aes: aes, nonce: nonce, blocks: blockCount(length) + 1)
         else { return nil }
         var plaintext = [UInt8](repeating: 0, count: length)
-        for i in 0..<length { plaintext[i] = sealed[i] ^ keystream[16 + i] }
-        guard let tag = cbcMAC(aes: aes, nonce: nonce, aad: aad, message: plaintext, micLength: micLength) else { return nil }
+        plaintext.withUnsafeMutableBufferPointer { plaintext in
+            keystream.withUnsafeBufferPointer { keystream in
+                sealed.withUnsafeBufferPointer { sealed in
+                    for i in 0..<length { plaintext[i] = sealed[i] ^ keystream[16 + i] }
+                }
+            }
+        }
+        guard let tag = cbcMAC(key: key, nonce: nonce, aad: aad, message: plaintext, micLength: micLength) else { return nil }
         var received = [UInt8](repeating: 0, count: micLength)
         for i in 0..<micLength { received[i] = sealed[length + i] ^ keystream[i] }
         return constantTimeEqual(tag, received) ? plaintext : nil
@@ -103,47 +115,52 @@ enum CCMP {
             && micLength >= 4 && micLength <= 16 && micLength % 2 == 0
     }
 
-    /// CBC-MAC over B0 | encoded AAD | message, each part zero padded to a block. Returns the first `micLength` bytes.
-    private static func cbcMAC(aes: AESECB, nonce: [UInt8], aad: [UInt8], message: [UInt8], micLength: Int) -> [UInt8]? {
-        var stream = [UInt8]()
-        stream.reserveCapacity(16 + blockCount(aad.count + 2) * 16 + blockCount(message.count) * 16)
-        // B0: flags | nonce | message length. Flags: Adata, (M - 2) / 2, L - 1.
-        let flags: UInt8 = (aad.isEmpty ? 0 : 0x40) | UInt8(((micLength - 2) / 2) << 3) | 0x01
-        stream.append(flags)
-        stream += nonce
-        stream.append(UInt8(message.count >> 8))
-        stream.append(UInt8(message.count & 0xFF))
-        if !aad.isEmpty {
-            stream.append(UInt8(aad.count >> 8))
-            stream.append(UInt8(aad.count & 0xFF))
-            stream += aad
-            stream += [UInt8](repeating: 0, count: (16 - stream.count % 16) % 16)
+    /// CBC-MAC over B0 | encoded AAD | message, each part zero padded to a block.
+    private static func cbcMAC(key: [UInt8], nonce: [UInt8], aad: [UInt8], message: [UInt8], micLength: Int) -> [UInt8]? {
+        let messageOffset = 16 + (aad.isEmpty ? 0 : blockCount(aad.count + 2) * 16)
+        let streamLength = messageOffset + blockCount(message.count) * 16
+        var stream = [UInt8](repeating: 0, count: streamLength)
+        stream.withUnsafeMutableBufferPointer { stream in
+            let bytes = stream.baseAddress!
+            // B0: flags | nonce | message length. Flags: Adata, (M - 2) / 2, L - 1.
+            bytes[0] = (aad.isEmpty ? 0 : 0x40) | UInt8(((micLength - 2) / 2) << 3) | 0x01
+            memcpy(bytes + 1, nonce, nonce.count)
+            bytes[14] = UInt8(message.count >> 8)
+            bytes[15] = UInt8(message.count & 0xFF)
+            if !aad.isEmpty {
+                bytes[16] = UInt8(aad.count >> 8)
+                bytes[17] = UInt8(aad.count & 0xFF)
+                memcpy(bytes + 18, aad, aad.count)
+            }
+            if !message.isEmpty { memcpy(bytes + messageOffset, message, message.count) }
         }
-        stream += message
-        stream += [UInt8](repeating: 0, count: (16 - stream.count % 16) % 16)
 
-        var x = [UInt8](repeating: 0, count: 16)
-        var y = [UInt8](repeating: 0, count: 16)
-        var offset = 0
-        while offset < stream.count {
-            for j in 0..<16 { x[j] ^= stream[offset + j] }
-            guard aes.process(x, &y, count: 16) else { return nil }
-            swap(&x, &y)
-            offset += 16
-        }
-        return Array(x.prefix(micLength))
+        var ciphertext = [UInt8](repeating: 0, count: streamLength)
+        var moved = 0
+        // Zero options select CBC without padding. A nil IV selects an all-zero IV.
+        let status = CCCrypt(CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES), 0,
+                             key, key.count, nil, stream, streamLength, &ciphertext, streamLength, &moved)
+        guard status == Int32(kCCSuccess), moved == streamLength else { return nil }
+        let lastBlock = streamLength - 16
+        return Array(ciphertext[lastBlock..<(lastBlock + micLength)])
     }
 
     /// Keystream blocks S_0 ... S_(blocks - 1) for counter mode with a 2 byte counter.
     private static func counterKeystream(aes: AESECB, nonce: [UInt8], blocks: Int) -> [UInt8]? {
         guard blocks > 0, blocks <= 0x10000 else { return nil }
-        var counters = [UInt8]()
-        counters.reserveCapacity(blocks * 16)
-        for i in 0..<blocks {
-            counters.append(0x01)  // flags: L - 1
-            counters += nonce
-            counters.append(UInt8(i >> 8))
-            counters.append(UInt8(i & 0xFF))
+        var counters = [UInt8](repeating: 0, count: blocks * 16)
+        counters.withUnsafeMutableBufferPointer { counters in
+            nonce.withUnsafeBufferPointer { nonce in
+                let bytes = counters.baseAddress!
+                let nonceBytes = nonce.baseAddress!
+                for i in 0..<blocks {
+                    let block = bytes + i * 16
+                    block[0] = 0x01  // flags: L - 1
+                    (block + 1).update(from: nonceBytes, count: nonce.count)
+                    block[14] = UInt8(i >> 8)
+                    block[15] = UInt8(i & 0xFF)
+                }
+            }
         }
         return aes.process(counters)
     }

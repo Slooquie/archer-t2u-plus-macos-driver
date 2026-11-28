@@ -483,6 +483,23 @@ test("AES-CCM: parameter checks") {
     expect(sealed?.count == 8 && sealed.flatMap { CCMP.ccmOpen(key: key, nonce: nonce, aad: [], sealed: $0) } == [])
 }
 
+test("AES-CCM: round trip and tamper rejection at every payload length through 2000") {
+    let key = hex("C0C1C2C3C4C5C6C7C8C9CACBCCCDCECF")
+    let nonce = hex("00000003020100A0A1A2A3A4A5")
+    let aad = hex("0001020304050607")
+    var rng = SplitMix64(state: 0x8821)
+    for length in 0...2000 {
+        let message = (0..<length).map { _ in UInt8.random(in: 0...255, using: &rng) }
+        guard var sealed = CCMP.ccmSeal(key: key, nonce: nonce, aad: aad, plaintext: message) else {
+            expect(false, "seal failed at length \(length)")
+            continue
+        }
+        expect(CCMP.ccmOpen(key: key, nonce: nonce, aad: aad, sealed: sealed) == message, "round trip at length \(length)")
+        sealed[length / 2] ^= 0x80  // For an empty payload this flips a MIC byte.
+        expect(CCMP.ccmOpen(key: key, nonce: nonce, aad: aad, sealed: sealed) == nil, "tampering at length \(length)")
+    }
+}
+
 test("CCMP: IEEE 802.11-2012 M.6.4 test vector") {
     // TK, PN, header and plaintext as in hostap wlantest/test_vectors.c (test_vector_ccmp, M.6.4).
     let tk = hex("c97c1f67ce371185514a8a19f2bdd52f")

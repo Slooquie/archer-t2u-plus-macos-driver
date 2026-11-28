@@ -1,7 +1,9 @@
-// Standalone tests for the Block Ack frame builders (Frames.swift) and the capability parsing (Dot11.swift).
+// Standalone tests for the frame builders (Frames.swift), the capability parsing (Dot11.swift) and A-MSDU parsing
+// (DataFrames.swift).
 //
 //   S=<scratch dir>; mkdir -p $S/ft && cp tools/tests/frames_tests.swift $S/ft/main.swift
-//   swiftc -O -swift-version 5 -o $S/ft/framestest Sources/RTL8821AU/Frames.swift Sources/RTL8821AU/Dot11.swift $S/ft/main.swift
+//   swiftc -O -swift-version 5 -o $S/ft/framestest Sources/RTL8821AU/Frames.swift Sources/RTL8821AU/Dot11.swift \
+//       Sources/RTL8821AU/DataFrames.swift $S/ft/main.swift
 //   $S/ft/framestest
 import Foundation
 
@@ -68,6 +70,57 @@ do {
     check("VHT 1 stream up to MCS7", Dot11.parseBeacon(beacon(ie: low))!.maxVHTMCS1SS == 7)
     let short: [UInt8] = [45, 2, 0x2c, 0x00]                                  // truncated HT element must not crash
     check("truncated HT element is tolerated", Dot11.parseBeacon(beacon(ie: short)) != nil)
+}
+
+// Association request capabilities: RX STBC (one stream) in HT and VHT
+do {
+    let f = Frames.associationRequest(src: sta, bssid: ap, ssid: Array("test".utf8), rsn: [], ht: true, width: 80, vht: true)
+    func element(_ id: UInt8) -> [UInt8]? {
+        var i = 28
+        while i + 2 <= f.count {
+            let len = Int(f[i + 1])
+            if f[i] == id { return Array(f[(i + 2)..<min(f.count, i + 2 + len)]) }
+            i += 2 + len
+        }
+        return nil
+    }
+    let ht = element(45) ?? []
+    check("HT capabilities: RX STBC one stream (bits 8-9 = 1)", ht.count >= 2 && (UInt16(ht[0]) | UInt16(ht[1]) << 8) >> 8 & 3 == 1, hex(ht))
+    let vht = element(191) ?? []
+    let info = vht.count >= 4 ? UInt32(vht[0]) | UInt32(vht[1]) << 8 | UInt32(vht[2]) << 16 | UInt32(vht[3]) << 24 : 0
+    check("VHT capabilities: RX STBC one stream (bits 8-10 = 1), short GI 80 kept", (info >> 8) & 7 == 1 && info & 0x20 != 0, String(info, radix: 16))
+}
+
+// QoS Control sits before HT Control: frames with the order bit set must not read the TID from HT Control
+do {
+    let hdr: [UInt8] = [0x88, 0x82, 0, 0] + sta + ap + ap + [0x10, 0x00]           // QoS data, from DS, order bit
+    let f = hdr + [0x85, 0x00] + [0x01, 0x02, 0x03, 0x04] + [0xaa, 0xaa, 0x03]      // QoS: TID 5, A-MSDU; HT Control
+    let info = DataFrames.parse(f)
+    check("QoS offset and header length with HT Control", info?.qosOffset == 24 && info?.headerLength == 30,
+          "\(info?.qosOffset ?? -1) \(info?.headerLength ?? -1)")
+    check("TID and A-MSDU bit read from QoS Control", info.map { f[$0.qosOffset] & 0x0f == 5 && f[$0.qosOffset] & 0x80 != 0 } == true)
+}
+
+// A-MSDU subframes: DA, SA, big endian length, MSDU, padded to 4 bytes except the last
+do {
+    let da: [UInt8] = sta, sa1: [UInt8] = [2, 0, 0, 0, 0, 1], sa2: [UInt8] = [2, 0, 0, 0, 0, 2]
+    let msdu1: [UInt8] = [0xaa, 0xaa, 0x03, 0, 0, 0, 0x08, 0x00, 1, 2, 3]          // 11 bytes: 14 + 11 = 25, pad 3
+    let msdu2: [UInt8] = [0xaa, 0xaa, 0x03, 0, 0, 0, 0x08, 0x06, 9]
+    let body = da + sa1 + [0, 11] + msdu1 + [0, 0, 0] + da + sa2 + [0, 9] + msdu2
+    let subs = DataFrames.amsduSubframes(body)
+    check("A-MSDU: two subframes", subs?.count == 2, "\(subs?.count ?? -1)")
+    if let subs, subs.count == 2 {
+        check("A-MSDU: addresses and payloads", subs[0].da == da && subs[0].sa == sa1 && subs[0].msdu == msdu1 && subs[1].sa == sa2 && subs[1].msdu == msdu2)
+        let e = DataFrames.ethernet(da: subs[1].da, sa: subs[1].sa, body: subs[1].msdu)
+        check("A-MSDU subframe to Ethernet: DA, SA, ethertype, payload", e == da + sa2 + [0x08, 0x06, 9], hex(e ?? []))
+    }
+    check("A-MSDU: a trailing pad after the last subframe is tolerated", DataFrames.amsduSubframes(body + [0])?.count == 2)   // 51 bytes, padded to 52
+    check("A-MSDU: a length past the end is rejected", DataFrames.amsduSubframes(Array(body.dropLast())) == nil)
+    check("A-MSDU: a short trailing fragment is rejected", DataFrames.amsduSubframes(body + [0, 0, 0, 1, 2, 3, 4]) == nil)
+    check("A-MSDU: an empty body is rejected", DataFrames.amsduSubframes([]) == nil)
+    // An ordinary frame with the A-MSDU flag flipped: its LLC/SNAP header lands where the first DA would be.
+    let injected = [0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00] + sa1 + [0, 3] + [1, 2, 3]
+    check("A-MSDU: first DA equal to an LLC/SNAP header is rejected (CVE-2020-24588)", DataFrames.amsduSubframes(injected) == nil)
 }
 
 print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")

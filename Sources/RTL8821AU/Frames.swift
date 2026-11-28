@@ -24,10 +24,14 @@ public enum Frames {
         mgmtHeader(subtype: 11, a1: bssid, a2: src, a3: bssid) + [0x00, 0x00, 0x01, 0x00, 0x00, 0x00]
     }
 
-    /// HT Capabilities element for a 1x1 20 MHz station: MCS 0 to 7, short GI for 20 MHz, A-MPDU up to 64 KB.
+    /// HT Capabilities element for a 1x1 20 MHz station: MCS 0 to 7, short GI for 20 MHz, RX STBC (one stream),
+    /// A-MPDU up to 64 KB.
     static func htCapabilities(width40: Bool) -> [UInt8] {
         var body: [UInt8] = []
-        body += width40 ? [0x6e, 0x00] : [0x2c, 0x00]   // HT cap info: SM power save disabled, short GI, 40 MHz when allowed
+        // HT cap info: SM power save disabled, short GI, 40 MHz when allowed; second byte: RX STBC, one stream.
+        // Linux rtw88 advertises RX STBC for every chip it drives, 1x1 ones (including the 8821A) too. An AP with
+        // two or more antennas can then use STBC towards us, which mostly helps at range.
+        body += width40 ? [0x6e, 0x01] : [0x2c, 0x01]
         body += [0x17]                          // A-MPDU: max length exponent 3 (64 KB), min start spacing 5
         body += [0xff] + [UInt8](repeating: 0, count: 15)   // supported MCS set: MCS 0-7
         body += [0x00, 0x00]                    // HT extended capabilities
@@ -36,10 +40,11 @@ public enum Frames {
         return ie(45, body)
     }
 
-    /// VHT Capabilities for a 1x1 station: 80 MHz, short GI, MCS 0 to 9, A-MPDU up to 64 KB.
+    /// VHT Capabilities for a 1x1 station: 80 MHz, short GI, RX STBC, MCS 0 to 9, A-MPDU up to 64 KB.
     static let vhtCapabilities: [UInt8] = {
-        // Info: max MPDU 11454 (2), no 160 MHz, short GI 80 (bit 5), max A-MPDU exponent 3 (bits 23 to 25).
-        let info: UInt32 = 2 | (1 << 5) | (3 << 23)
+        // Info: max MPDU 11454 (2), no 160 MHz, short GI 80 (bit 5), RX STBC one stream (bits 8 to 10),
+        // max A-MPDU exponent 3 (bits 23 to 25).
+        let info: UInt32 = 2 | (1 << 5) | (1 << 8) | (3 << 23)
         var body: [UInt8] = [UInt8(info & 0xff), UInt8((info >> 8) & 0xff), UInt8((info >> 16) & 0xff), UInt8(info >> 24)]
         body += [0xfe, 0xff, 0xb1, 0x01]        // RX MCS map (1 stream, MCS 0-9), highest rate 433
         body += [0xfe, 0xff, 0xb1, 0x01]        // TX MCS map, highest rate 433
