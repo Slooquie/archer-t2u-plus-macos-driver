@@ -19,7 +19,10 @@ public final class Session {
     var tk: [UInt8]?
     var txPN: UInt64 = 0
     var txSeq: UInt16 = 0
-    var rxPN: UInt64 = 0
+    /// Receive replay counters, one per TID for QoS data and one more (index 16) for non-QoS frames, as 802.11
+    /// requires: the AP numbers frames of all TIDs from one counter but may send them out of order across TIDs.
+    static let nonQoSReplaySlot = 16
+    var rxPN = [UInt64](repeating: 0, count: 17)
     var gtk: [UInt8]?
     var gtkID: UInt8 = 1
     /// Cipher of broadcast and multicast frames from the AP: CCMP (type 4) or TKIP (type 2), from its RSN element.
@@ -31,7 +34,7 @@ public final class Session {
     public private(set) var tkipMICFailures = 0
     /// Broadcast and multicast frames from the AP that were decrypted with the group key.
     public private(set) var groupFramesDecrypted = 0
-    var gtkPN: UInt64 = 0
+    var gtkPN = [UInt64](repeating: 0, count: 17)
     public private(set) var handshakeDone = false
     public var verbose = false
     public private(set) var linkLost: String?
@@ -40,7 +43,7 @@ public final class Session {
     var burstStart = Date()
 
     // Receive side Block Ack (A-MPDU) state, one reorder window per TID with an agreement.
-    struct RxPending { var info: DataFrameInfo; var body: [UInt8]; var pn: UInt64?; var since: Date }
+    struct RxPending { var info: DataFrameInfo; var body: [UInt8]; var pn: UInt64?; var replaySlot: Int; var amsdu: Bool; var since: Date }
     struct ReorderState { var winStart: UInt16; var buf: [UInt16: RxPending] = [:] }
     var reorder: [UInt8: ReorderState] = [:]
     public private(set) var baAgreements = 0
@@ -59,7 +62,12 @@ public final class Session {
     var txAggGaveUp = false
     /// Reorder statistics: frames delivered in order, duplicates dropped, window slides, holes given up on.
     public private(set) var reorderStats = (inOrder: 0, duplicates: 0, slides: 0, holesGivenUp: 0, ampduFrames: 0)
+    /// A-MSDU frames whose subframes could not be parsed (or that looked like an A-MSDU injection) and were dropped.
+    public private(set) var malformedAMSDUs = 0
     public private(set) var lastBeacon = Date()
+    /// When a data frame from the access point last decrypted and passed the replay check. Counts as a sign of life
+    /// alongside beacons, which can be missed for a while under heavy traffic.
+    public private(set) var lastHeardFromAP = Date()
     /// Smoothed signal strength of the access point's beacons in dBm (nil until one is heard).
     public private(set) var signalDBm: Int?
     let lock = NSRecursiveLock()          // HostNet and the TX path are shared by the RX loop and the tunnel reader
@@ -301,6 +309,9 @@ public final class Session {
 
     /// IP packet from the host (for example from the tunnel) to the network.
     public func sendIP(_ packet: [UInt8]) throws {
+        // Wait for room in the USB queue before taking the lock: a full queue would otherwise hold up the receive
+        // path, which needs the same lock, for as long as it takes to drain.
+        sta.chip.waitForTXRoom(queue: .data(tid: 0))
         lock.lock(); defer { lock.unlock() }
         try sendAll(net.send(ipPacket: packet, now: Self.now()))
     }
@@ -323,8 +334,10 @@ public final class Session {
         let forUs = info.a1 == sta.mac
         let group = info.a1.first.map { $0 & 1 == 1 } ?? false
         guard forUs || group else { return false }
-        // A-MSDU frames are not supported (we decline them in the Block Ack setup).
-        if info.qos && f.frame[info.headerLength - 2] & 0x80 != 0 && f.frame.count > info.headerLength { return true }
+        let tid = info.qos ? f.frame[info.qosOffset] & 0x0f : nil
+        // A-MSDU (several MSDUs in one frame). We decline them inside A-MPDUs in the Block Ack setup, but every HT
+        // station must accept them on their own, and some access points send them.
+        let amsdu = info.qos && f.frame[info.qosOffset] & 0x80 != 0
         var body: [UInt8]
         var pn: UInt64?
         if info.protected {
@@ -352,9 +365,12 @@ public final class Session {
         }
         stats.rxFrames += 1
         rxRates[f.rateIndex, default: 0] += 1
-        let pending = RxPending(info: info, body: body, pn: pn, since: Date())
-        if forUs, info.qos, info.subtype == 8 {
-            let tid = f.frame[info.headerLength - 2] & 0x0f
+        // TKIP's Michael MIC covers non-QoS frames and TID 0 frames alike as priority 0, so they share a replay
+        // counter; otherwise a frame could be replayed in the other form. CCMP binds the TID into its AAD.
+        let tkipGroup = !forUs && groupCipher == .tkip
+        let pending = RxPending(info: info, body: body, pn: pn, replaySlot: tid.map(Int.init) ?? (tkipGroup ? 0 : Self.nonQoSReplaySlot),
+                                amsdu: amsdu, since: Date())
+        if forUs, let tid, info.subtype == 8 {
             if reorder[tid] != nil {
                 let seq = (UInt16(f.frame[22]) | UInt16(f.frame[23]) << 8) >> 4
                 try reorderInsert(tid: tid, seq: seq, pending)
@@ -365,15 +381,28 @@ public final class Session {
         return true
     }
 
-    /// Hand one MSDU to the upper layers: replay check, EAPOL or Ethernet conversion.
+    /// Hand one received MPDU to the upper layers: replay check, then each MSDU it carries to EAPOL or Ethernet.
     func deliver(_ p: RxPending) throws {
         if let pn = p.pn {
-            // Replay protection: the packet number must increase (CCMP.decrypt does not check it).
+            // Replay protection: the packet number must increase within the frame's TID (CCMP.decrypt does not check it).
             // Done here, after reordering, so a retransmitted subframe is not mistaken for a replay.
-            if p.info.a1 == sta.mac { guard pn > rxPN else { stats.rxDecryptFail += 1; return }; rxPN = pn }
-            else { guard pn > gtkPN else { stats.rxDecryptFail += 1; return }; gtkPN = pn }
+            let slot = p.replaySlot
+            if p.info.a1 == sta.mac { guard pn > rxPN[slot] else { stats.rxDecryptFail += 1; return }; rxPN[slot] = pn }
+            else { guard pn > gtkPN[slot] else { stats.rxDecryptFail += 1; return }; gtkPN[slot] = pn }
+            lastHeardFromAP = Date()
         }
-        if let eapol = DataFrames.eapol(body: p.body) {
+        if p.amsdu {
+            guard let subframes = DataFrames.amsduSubframes(p.body) else { malformedAMSDUs += 1; return }
+            for s in subframes where s.da == sta.mac || s.da[0] & 1 == 1 {
+                try deliverMSDU(s.msdu, da: s.da, sa: s.sa)
+            }
+        } else {
+            try deliverMSDU(p.body, da: p.info.a1, sa: p.info.a3)
+        }
+    }
+
+    private func deliverMSDU(_ msdu: [UInt8], da: [UInt8], sa: [UInt8]) throws {
+        if let eapol = DataFrames.eapol(body: msdu) {
             guard let sup = supplicant else { return }
             let actions = sup.handle(eapol: eapol)
             if let k = EAPOLKey.parse(eapol), k.keyInfo == 0x008a { msg1Count += 1 }
@@ -381,8 +410,8 @@ public final class Session {
                 log(String(format: "EAPOL-Key received: keyInfo=0x%04x replay=%llu -> %d action(s)", k.keyInfo, k.replayCounter, actions.count))
             }
             try perform(actions)
-        } else if let eth = DataFrames.ethernet(info: p.info, body: p.body) {
-            if p.info.a3 == sta.mac { return }              // our own broadcast reflected by the AP
+        } else if let eth = DataFrames.ethernet(da: da, sa: sa, body: msdu) {
+            if sa == sta.mac { return }                     // our own broadcast reflected by the AP
             try sendAll(net.receive(ethernet: eth, now: Self.now()))
         }
     }
@@ -407,6 +436,8 @@ public final class Session {
                 let params = UInt16(b[27]) | UInt16(b[28]) << 8
                 let ssn = (UInt16(b[31]) | UInt16(b[32]) << 8) >> 4
                 let tid = UInt8((params >> 2) & 0xf)
+                // A repeated request (the AP restarting the agreement) must not drop what is already buffered.
+                try flushReorder(tid: tid)
                 reorder[tid] = ReorderState(winStart: ssn)
                 baAgreements += 1
                 if verbose { log("ADDBA request for TID \(tid), starting sequence \(ssn), accepting with a window of 64") }
@@ -433,8 +464,7 @@ public final class Session {
                     if tid == 0 { txAgg = .none; txAggGaveUp = true; rateControl?.framesPerExchange = 1 }
                     if verbose { log("DELBA from the access point ends our transmit agreement") }
                 } else {
-                    if var st = reorder[tid] { try releaseUpTo(&st, UInt16((Int(st.winStart) + 4095) & 0xfff)); }
-                    reorder[tid] = nil
+                    try flushReorder(tid: tid)
                     if verbose { log("DELBA for TID \(tid)") }
                 }
             default: break
@@ -483,6 +513,13 @@ public final class Session {
         try releaseInOrder(&st)
     }
 
+    /// End the reorder window for `tid`, delivering everything still buffered in sequence order.
+    func flushReorder(tid: UInt8) throws {
+        guard var st = reorder[tid] else { return }
+        reorder[tid] = nil
+        try releaseUpTo(&st, UInt16((Int(st.winStart) + 4095) & 0xfff))
+    }
+
     /// A hole that is not filled within 100 ms is given up on, so one lost frame cannot stall the stream.
     func flushStaleReorder(now: Date) throws {
         for tid in Array(reorder.keys) {
@@ -516,8 +553,8 @@ public final class Session {
             case let .send(eapol):
                 if verbose, let k = EAPOLKey.parse(eapol) { log(String(format: "EAPOL-Key sent: keyInfo=0x%04x", k.keyInfo)) }
                 try sendEAPOL(eapol)
-            case let .installPTK(key): tk = key; txPN = 0; rxPN = 0; log("pairwise key installed")
-            case let .installGTK(key, id, _): gtk = key; gtkID = id; gtkPN = 0; log("group key installed (id \(id), \(groupCipher == .tkip ? "TKIP" : "CCMP"))")
+            case let .installPTK(key): tk = key; txPN = 0; rxPN = rxPN.map { _ in 0 }; log("pairwise key installed")
+            case let .installGTK(key, id, _): gtk = key; gtkID = id; gtkPN = gtkPN.map { _ in 0 }; log("group key installed (id \(id), \(groupCipher == .tkip ? "TKIP" : "CCMP"))")
             case .complete: handshakeDone = true; log("4-way handshake complete")
             case let .failure(why): log("handshake frame rejected: \(why)")      // non-latching, the AP may retransmit
             }
@@ -584,9 +621,20 @@ public final class Session {
     }
 
     /// Get an address by DHCP.
-    public func dhcp(timeout: TimeInterval = 15) throws -> LeaseInfo {
-        lock.lock(); let first = net.startDHCP(now: Self.now()); try sendAll(first); lock.unlock()
-        try pump(duration: timeout) { net.lease != nil }
+    /// Get a lease. With `previousAddress` (dotted quad) the server is first asked for that address again (INIT-REBOOT).
+    /// `stop` ends the wait early; the call then fails like a timeout.
+    public func dhcp(timeout: TimeInterval = 15, previousAddress: String? = nil, stop: @escaping () -> Bool = { false }) throws -> LeaseInfo {
+        let previous = previousAddress.flatMap { IPv4Address(string: $0) }
+        lock.lock(); let first = net.startDHCP(now: Self.now(), previousAddress: previous); try sendAll(first); lock.unlock()
+        var stopped = false
+        let stopRequested = { if !stopped && stop() { stopped = true }; return stopped }
+        if previous != nil {
+            // INIT-REBOOT resolves first (ACK, NAK, or HostNet giving up after its tries); discovery then still gets
+            // the whole timeout. The limit on this first wait is only a safety net, never shorter than those tries.
+            let rebootTime = Double(HostNet.dhcpMaxRebootAttempts) * HostNet.dhcpRebootRetry + 1
+            try pump(duration: max(timeout, rebootTime)) { net.lease != nil || net.dhcpState != .rebooting || stopRequested() }
+        }
+        try pump(duration: timeout) { net.lease != nil || stopRequested() }
         guard let lease = net.lease else {
             throw SessionError.timeout("DHCP (no answer from the network's DHCP server; sent \(stats.txFrames) frames, received \(stats.rxFrames) data frames, \(stats.rxDecryptFail) failed decryption, \(rxRates.values.reduce(0, +)) counted by rate)")
         }
@@ -637,8 +685,10 @@ extension Session {
             _ = readerDone.wait(timeout: .now() + 2)
             lock.lock(); net.onIPPacket = nil; lock.unlock()
         }
-        try pump(duration: .infinity) { linkLost != nil || stop() || Date().timeIntervalSince(lastBeacon) > 8 }
-        if linkLost == nil && Date().timeIntervalSince(lastBeacon) > 8 { linkLost = "no beacons from the access point for 8 seconds" }
+        // The access point counts as gone when neither a beacon nor a valid data frame has come from it for 8 seconds.
+        let silent = { Date().timeIntervalSince(max(self.lastBeacon, self.lastHeardFromAP)) > 8 }
+        try pump(duration: .infinity) { linkLost != nil || stop() || silent() }
+        if linkLost == nil && silent() { linkLost = "nothing heard from the access point (no beacons, no data) for 8 seconds" }
     }
 }
 

@@ -224,7 +224,7 @@ extension RTL8821AU {
         tdec = (tdec & ~C.R92C_TDECTRL_BLK_DESC_NUM_M) | (Layout.txAggDescNum << C.R92C_TDECTRL_BLK_DESC_NUM_S)
         try write32(C.R92C_TDECTRL, tdec)
         try write8(C.R21A_DWBCN1_CTRL, UInt8(Layout.txAggDescNum << 1))
-        try write16(C.R92C_RXDMA_AGG_PG_TH, 0x01 | (0x10 << 8))        // ac_usb_dma_size | (ac_usb_dma_time << 8)
+        try write16(C.R92C_RXDMA_AGG_PG_TH, 0x05 | (0x20 << 8))        // ac_usb_dma_size | (ac_usb_dma_time << 8)
         try setBits8(C.R92C_TRXDMA_CTRL, clear: 0, set: UInt8(C.R92C_TRXDMA_CTRL_RXDMA_AGG_EN))
         // Beacon registers.
         try write8(C.R92C_BCN_CTRL(0), UInt8(C.R92C_BCN_CTRL_DIS_TSF_UDT0))

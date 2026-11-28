@@ -65,11 +65,17 @@ The library never needs root. Only the service does, to create the `utun` interf
   tuned to 40 MHz made the AP send 80 MHz frames that could not be heard; association, EAPOL and DHCP (basic rate, duplicated
   across 20 MHz channels) still worked, which made it look like a TCP bug. At 40 MHz the station joins as plain HT40.
 - WPA2: PMK by PBKDF2, four-way handshake with a downgrade check against the beacon's RSN element, software CCMP. Replay
-  checks run after Block Ack reordering, otherwise a retransmitted subframe looks like a replay.
+  checks run after Block Ack reordering, otherwise a retransmitted subframe looks like a replay, and use one counter per TID
+  (plus one for non-QoS frames), since the AP numbers each TID's frames independently. For a TKIP group key, non-QoS and
+  TID 0 share a counter because the Michael MIC treats both as priority 0.
+- A-MSDUs are received and split into their subframes. One whose first destination address reads like an LLC/SNAP header is
+  dropped: that is the shape of the A-MSDU injection attack (FragAttacks, CVE-2020-24588). The QoS Control field is read at its
+  own offset, since HT Control follows it when the order bit is set.
+- The HT and VHT capabilities advertise receive STBC (one stream), as Linux rtw88 does for this chip.
 - TKIP is receive only, for networks whose group cipher is TKIP (a REV Control Hub does this). The Michael key is bytes 16
   to 23 of the group key. DHCP is asked for unicast replies on such networks, so joining does not depend on it.
 - Block Ack, receiving: the AP's ADDBA request is accepted with a window of 64, frames are reordered per TID, and a hole that is
-  not filled in 100 ms is given up on.
+  not filled in 100 ms is given up on. A new ADDBA request or a DELBA for a TID first releases whatever that TID has buffered.
 - Block Ack, sending: the station asks for an agreement for TID 0 once it has a key. Frames inside an agreement are retried up
   to 31 times, because a frame the chip abandons leaves a hole the AP waits on. `Session.verifyAggregation` compares a ping
   burst with and without aggregation and switches it off for an access point that does worse.
@@ -85,6 +91,10 @@ counting fixed airtime per frame exchange (divided by the typical number of fram
   attempt, then an identical copy (retry bit set, same sequence and packet number) at the current rate. A receiver that got both
   discards the second.
 
+Probes go mostly to the next faster rate, and every third one to the next slower rate, so the controller can step down
+before the current rate collapses. An estimate for a rate other than the current one expires after 600 frames and is measured
+again. If the current rate collapses and nothing measured is usable, it drops to the fastest lower rate not known to be dead.
+
 A 15 second fallback to a fixed OFDM 24 rate follows 40 undelivered frames in a row, as insurance against an access point that
 mishandles HT rates.
 
@@ -93,6 +103,11 @@ mishandles HT rates.
 `rtlctl daemon` is a launchd daemon with a `LaunchEvents` rule that starts it when USB `2357:0120` appears and exits after the
 adapter has been gone for 15 seconds. Each connection attempt starts from a fresh chip initialisation. Backoff between attempts
 is 1, 2, 4, 8, 16, then 30 seconds; a network whose key was refused is not retried until the user joins again.
+
+After a lost link (deauthenticated, or nothing heard from the AP, beacons or data, for 8 seconds) the next attempt asks the
+DHCP server for the previous address first (INIT-REBOOT, falling back to discovery). The `utun` is kept in the meantime with
+its default routes and its host route to the router withdrawn; if the lease comes back the same, the same interface carries
+on, so its name and address do not change. A stop, a pause, a scan or a different network closes it.
 
 The control socket speaks newline-delimited JSON, protocol version 1: `status`, `networks`, `scan`, `saved`, `join` (name plus
 `pmkHex`, or name only for a saved network), `disconnect`, `setAutoConnect`, `forget`, `ping`, and development commands
@@ -129,5 +144,5 @@ Other chips need their own tables and power sequences from the reference driver.
 ## Not done
 
 WPA3-SAE and protected management frames, 802.1X, IPv6, open networks, regional channel and power enforcement, transmit power
-tuning beyond the ROM values, LDPC and STBC, A-MSDU, power save, roaming between access points, USB-level batching of several
+tuning beyond the ROM values, LDPC, transmit STBC, sending A-MSDUs, power save, roaming between access points, USB-level batching of several
 frames per transfer, a tunnel MTU above 1400, and any automated hardware test.

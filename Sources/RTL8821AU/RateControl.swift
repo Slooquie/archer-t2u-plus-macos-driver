@@ -3,7 +3,8 @@
 // The chip reports, for every frame sent with SPE_RPT set, how many attempts it needed and whether it got through
 // (r12a_ratectl_tx_complete in FreeBSD feeds the same data to net80211's rate control). This is a small
 // Minstrel-style controller: it keeps a smoothed per-attempt success probability for each candidate rate, uses the
-// rate with the best expected throughput, and spends a few frames now and then trying higher rates.
+// rate with the best expected throughput, and probes higher rates and the next lower one. Old estimates for
+// other rates expire, and a promising unmeasured lower rate can take over on a prior.
 import Foundation
 
 /// A candidate rate: the index used in TX descriptors and its nominal speed (Mbit/s) with the guard interval
@@ -57,7 +58,8 @@ public struct RateChoice: Equatable {
 public final class RateController {
     private struct Stat {
         var prob = 0.0                  // smoothed per-attempt success probability
-        var known = false               // false until a full window of results has been seen
+        var known = false               // true once seeded or measured
+        var lastUpdated = 0             // frame count at the last estimate update
         var winAttempts = 0, winSuccesses = 0
         var totalAttempts = 0, totalSuccesses = 0
         var framesOK = 0, framesFailed = 0
@@ -67,8 +69,10 @@ public final class RateController {
     public let options: [RateOption]
     private var stats: [Stat]
     private var best: Int
+    private var frameCount = 0
     private var sinceProbe = 0
     private var probeCursor = 0
+    private var upProbeCursor = 0
     private let lock = NSLock()
     /// A probe is sent after this many ordinary frames.
     public var probeInterval = 12
@@ -76,6 +80,10 @@ public final class RateController {
     public var windowSize = 6
     /// Smoothing: weight of the newest window.
     public var alpha = 0.4
+    /// An estimate for a rate other than the current one expires after this many frames.
+    public var staleAfterFrames = 600
+    /// Success probability assumed when stepping down to a rate without a fresh estimate.
+    public var downPrior = 0.85
     /// Fixed airtime per frame exchange in microseconds (contention, preamble, SIFS, acknowledgement). Small frames
     /// such as TCP ACKs take about the same time at any rate, so for them reliability matters more than speed.
     public var overheadMicros = 200.0
@@ -101,9 +109,10 @@ public final class RateController {
 
     public var currentRate: UInt8 { lock.lock(); defer { lock.unlock() }; return options[best].index }
 
-    /// Rate for the next frame of `bytes` bytes.
+    /// Rate for the next frame of `bytes` bytes, occasionally probing a higher or lower rate.
     public func next(bytes: Int = 1500) -> RateChoice {
         lock.lock(); defer { lock.unlock() }
+        frameCount += 1
         avgBytes = avgBytes * 0.97 + Double(bytes) * 0.03
         sinceProbe += 1
         if sinceProbe >= probeInterval, let p = probeCandidate() {
@@ -113,7 +122,7 @@ public final class RateController {
         return RateChoice(rate: options[best].index, isProbe: false)
     }
 
-    /// Record the outcome of one frame: attempts used (retries + 1) and whether it was delivered.
+    /// Record attempts used (retries + 1) and delivery. A folded window refreshes the rate's estimate.
     public func report(rate: UInt8, attempts: Int, delivered: Bool) {
         lock.lock(); defer { lock.unlock() }
         guard let i = options.firstIndex(where: { $0.index == rate }) else { return }
@@ -125,44 +134,81 @@ public final class RateController {
         if delivered { stats[i].framesOK += 1 } else { stats[i].framesFailed += 1 }
         if stats[i].winAttempts >= windowSize || (!delivered && stats[i].winAttempts >= 3) {
             let p = Double(stats[i].winSuccesses) / Double(stats[i].winAttempts)
-            stats[i].prob = stats[i].known ? stats[i].prob * (1 - alpha) + p * alpha : p
+            let hadEstimate = hasEstimate(i)
+            stats[i].prob = hadEstimate ? stats[i].prob * (1 - alpha) + p * alpha : p
             stats[i].known = true
+            stats[i].lastUpdated = frameCount
             stats[i].winAttempts = 0; stats[i].winSuccesses = 0
             if stats[i].prob < 0.1 { stats[i].skipProbes = 8 }
             else if i > best && throughput(i) < throughput(best) { stats[i].skipProbes = 3 }
+            else if !hadEstimate { stats[i].skipProbes = 0 }
             reselect()
         }
     }
 
+    private func hasEstimate(_ i: Int) -> Bool {
+        stats[i].known && (i == best || frameCount - stats[i].lastUpdated <= staleAfterFrames)
+    }
+
     /// Expected goodput of an option in Mbit/s for the typical frame size: bits delivered per microsecond of airtime,
     /// where each delivered frame costs its fixed overhead plus its time on the air, divided by the chance an attempt
-    /// succeeds. 0 for rates with no usable estimate.
+    /// succeeds. 0 for unknown, stale or hopeless rates.
     private func throughput(_ i: Int) -> Double {
-        let s = stats[i]
-        guard s.known, s.prob >= 0.1 else { return 0 }
+        guard hasEstimate(i), stats[i].prob >= 0.1 else { return 0 }
+        return throughput(i, probability: stats[i].prob)
+    }
+
+    private func throughput(_ i: Int, probability: Double) -> Double {
         let bits = avgBytes * 8
-        return bits / ((overheadMicros / _framesPerExchange + bits / options[i].mbps) / s.prob)
+        return bits / ((overheadMicros / _framesPerExchange + bits / options[i].mbps) / probability)
     }
 
     private func reselect() {
         var top = best
         var topTP = throughput(best)
+        if best > 0 {
+            let lower = best - 1
+            if !hasEstimate(lower), throughput(lower, probability: downPrior) > topTP * 1.10 {
+                stats[lower].known = true
+                stats[lower].prob = downPrior
+                stats[lower].lastUpdated = frameCount
+                stats[lower].skipProbes = 0
+                best = lower
+                return
+            }
+        }
         for i in options.indices where throughput(i) > topTP * 1.02 { top = i; topTP = throughput(i) }
-        // If the current rate has collapsed and nothing else is known, drop to the next lower rate.
-        if topTP == 0 && best > 0 { top = best - 1; stats[top].known = true; stats[top].prob = max(stats[top].prob, 0.5) }
+        // If the current rate has collapsed and nothing else is usable, drop to the fastest lower rate that is not
+        // known to be hopeless, so a run of failed probes on the next one down cannot pin us to a dead rate. If every
+        // lower rate is freshly measured as hopeless, stay: the current one is no worse.
+        if topTP == 0, let lower = (0..<best).last(where: { !(hasEstimate($0) && stats[$0].prob < 0.1) }) {
+            top = lower
+            stats[top].known = true
+            stats[top].prob = max(hasEstimate(top) ? stats[top].prob : 0, 0.5)
+            stats[top].lastUpdated = frameCount
+        }
         best = top
     }
 
-    /// The next rate worth a trial: the next step up, and every fourth time the step after that, skipping rates that
-    /// recently tested badly (they sit out a few turns so a hopeless rate does not eat airtime).
+    /// Try the next step down every third turn, or right away if it needs a fresh estimate and best is struggling.
+    /// Otherwise try the next step up, or the step after that every fourth up-probe. Bad results sit out until their
+    /// skip count runs down or their estimate expires.
     private func probeCandidate() -> Int? {
-        let above = Array((best + 1)..<options.count)
-        guard !above.isEmpty else { return nil }
-        for i in above where stats[i].skipProbes > 0 { stats[i].skipProbes -= 1 }
+        let lower = best - 1
+        let above = (best + 1)..<options.count
+        for i in max(0, lower)..<options.count where i != best {
+            if !hasEstimate(i) { stats[i].skipProbes = 0 }
+            else if stats[i].skipProbes > 0 { stats[i].skipProbes -= 1 }
+        }
+        probeCursor += 1
+        if lower >= 0, stats[lower].skipProbes == 0,
+           probeCursor % 3 == 0 || (stats[best].prob < 0.5 && !hasEstimate(lower)) {
+            return lower
+        }
         let eligible = above.filter { stats[$0].skipProbes == 0 }
         guard !eligible.isEmpty else { return nil }
-        probeCursor += 1
-        return probeCursor % 4 == 0 ? eligible[min(1, eligible.count - 1)] : eligible[0]
+        upProbeCursor += 1
+        return upProbeCursor % 4 == 0 ? eligible[min(1, eligible.count - 1)] : eligible[0]
     }
 
     /// One line per rate that has been used, for diagnostics.

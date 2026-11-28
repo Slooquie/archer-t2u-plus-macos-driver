@@ -425,7 +425,7 @@ private struct DHCPReply {
 /// calls re-entrantly go to that inner caller, not to the outer one.
 final class HostNet {
     enum DHCPState: Equatable {
-        case idle, selecting, requesting, bound, renewing, rebinding
+        case idle, selecting, requesting, rebooting, bound, renewing, rebinding
     }
 
     // MARK: Tunables
@@ -441,6 +441,10 @@ final class HostNet {
     static let dhcpMaxBackoff: TimeInterval = 32
     /// REQUEST transmissions in the requesting state before discovery starts over.
     static let dhcpMaxRequestAttempts = 4
+    /// INIT-REBOOT (asking for the previous address again): REQUEST transmissions, and the wait after each, before
+    /// falling back to discovery. Kept short because a server that ignores the request costs that much time.
+    static let dhcpMaxRebootAttempts = 2
+    static let dhcpRebootRetry: TimeInterval = 1.5
     /// Lower bound on the retry interval while renewing or rebinding (RFC 2131 section 4.4.5).
     static let dhcpMinRenewRetry: TimeInterval = 60
     /// Used when an ACK carries no usable lease time.
@@ -536,8 +540,25 @@ final class HostNet {
 
     /// Starts, or restarts, DHCP. Any held lease, ARP state, queued packets and ping records are
     /// discarded. Returns the broadcast DISCOVER to transmit.
-    func startDHCP(now: TimeInterval) -> [[UInt8]] {
-        return restartDiscovery(now: now)
+    ///
+    /// With `previousAddress` (the address of a recent lease on the same network) the client starts in the
+    /// INIT-REBOOT state instead (RFC 2131 section 3.2): a broadcast REQUEST for that address, no server identifier.
+    /// An ACK binds at once, a NAK or silence falls back to normal discovery.
+    func startDHCP(now: TimeInterval, previousAddress: IPv4Address? = nil) -> [[UInt8]] {
+        guard let previous = previousAddress, previous.isUsableUnicast else { return restartDiscovery(now: now) }
+        let hadLease = lease != nil
+        lease = nil
+        clearNeighborState()
+        pings.removeAll()
+        xid = randomBytes(4).be32(0)
+        dhcpState = .rebooting
+        offeredAddress = previous
+        offeredServer = .unspecified
+        transactionStart = now
+        sendCount = 0
+        let out = sendCurrentDHCPMessage(now: now)
+        if hadLease { onLeaseLost?() }
+        return out
     }
 
     /// Feeds one received Ethernet frame (no FCS). Returns frames to transmit in response.
@@ -929,6 +950,12 @@ final class HostNet {
             nextRetransmit = now + Self.dhcpBackoff(attempt: sendCount)
             sendCount += 1
             return transmitDHCP(m, src: .unspecified, dst: .broadcast, now: now)
+        case .rebooting:
+            let m = makeDHCPMessage(type: DHCPMessageType.request, secs: secs, broadcastFlag: broadcastFlagForDiscover,
+                                    ciaddr: .unspecified, requested: offeredAddress, server: nil)
+            nextRetransmit = now + Self.dhcpRebootRetry
+            sendCount += 1
+            return transmitDHCP(m, src: .unspecified, dst: .broadcast, now: now)
         case .renewing:
             guard let lease else { return restartDiscovery(now: now) }
             let m = makeDHCPMessage(type: DHCPMessageType.request, secs: secs, broadcastFlag: false,
@@ -957,6 +984,10 @@ final class HostNet {
         case .requesting:
             guard now >= nextRetransmit else { return [] }
             if sendCount >= Self.dhcpMaxRequestAttempts { return beginDiscovery(now: now) }
+            return sendCurrentDHCPMessage(now: now)
+        case .rebooting:
+            guard now >= nextRetransmit else { return [] }
+            if sendCount >= Self.dhcpMaxRebootAttempts { return beginDiscovery(now: now) }
             return sendCurrentDHCPMessage(now: now)
         case .bound:
             guard let lease else { return restartDiscovery(now: now) }
@@ -1004,7 +1035,12 @@ final class HostNet {
                 return []
             }
             return accept(reply, now: now)
-        case (.requesting, DHCPMessageType.nak), (.renewing, DHCPMessageType.nak), (.rebinding, DHCPMessageType.nak):
+        case (.rebooting, DHCPMessageType.ack):
+            // Any server may answer an INIT-REBOOT request, but only for the address that was asked for.
+            guard reply.yiaddr == offeredAddress else { return [] }
+            return accept(reply, now: now)
+        case (.requesting, DHCPMessageType.nak), (.rebooting, DHCPMessageType.nak),
+             (.renewing, DHCPMessageType.nak), (.rebinding, DHCPMessageType.nak):
             return restartDiscovery(now: now)
         default:
             return []

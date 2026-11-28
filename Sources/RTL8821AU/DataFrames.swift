@@ -5,6 +5,8 @@ public struct DataFrameInfo {
     public var toDS: Bool, fromDS: Bool, protected: Bool, qos: Bool
     public var subtype: UInt8
     public var headerLength: Int
+    /// Offset of the QoS Control field (TID in bits 0 to 3, A-MSDU present in bit 7). Only meaningful when `qos`.
+    public var qosOffset: Int
     public var a1: [UInt8], a2: [UInt8], a3: [UInt8]
     public var hasPayload: Bool { subtype & 0x04 == 0 }       // null data frames carry nothing
 }
@@ -21,11 +23,12 @@ public enum DataFrames {
         let qos = subtype & 0x08 != 0
         var len = 24
         if toDS && fromDS { len += 6 }
+        let qosOffset = len
         if qos { len += 2 }
-        if qos && f[1] & 0x80 != 0 { len += 4 }                // HT control field
+        if qos && f[1] & 0x80 != 0 { len += 4 }                // HT control field, after QoS Control
         guard f.count >= len else { return nil }
         return DataFrameInfo(toDS: toDS, fromDS: fromDS, protected: f[1] & 0x40 != 0, qos: qos, subtype: subtype,
-                             headerLength: len, a1: Array(f[4..<10]), a2: Array(f[10..<16]), a3: Array(f[16..<22]))
+                             headerLength: len, qosOffset: qosOffset, a1: Array(f[4..<10]), a2: Array(f[10..<16]), a3: Array(f[16..<22]))
     }
 
     /// Station to AP data frame header (To DS): A1 = BSSID, A2 = our address, A3 = destination.
@@ -54,10 +57,37 @@ public enum DataFrames {
     /// Plain 802.11 body (after any decryption) of a frame from the AP to an Ethernet frame.
     /// From DS: A1 = destination, A2 = BSSID, A3 = source.
     public static func ethernet(info: DataFrameInfo, body: [UInt8]) -> [UInt8]? {
-        guard info.fromDS, !info.toDS, body.count >= 8,
-              Array(body[0..<3]) == [0xaa, 0xaa, 0x03] else { return nil }
+        guard info.fromDS, !info.toDS else { return nil }
+        return ethernet(da: info.a1, sa: info.a3, body: body)
+    }
+
+    /// One MSDU (LLC/SNAP + payload) with its addresses to an Ethernet frame.
+    public static func ethernet(da: [UInt8], sa: [UInt8], body: [UInt8]) -> [UInt8]? {
+        guard body.count >= 8, Array(body[0..<3]) == [0xaa, 0xaa, 0x03] else { return nil }
         // OUI 00-00-00 is Ethernet, 00-00-f8 is bridge tunnel; both carry an ethertype next.
-        return info.a1 + info.a3 + Array(body[6...])
+        return da + sa + Array(body[6...])
+    }
+
+    /// The subframes of an A-MSDU body (after any decryption): destination, source, a 2 byte big endian length, then
+    /// the MSDU, each subframe but the last padded to a multiple of 4 bytes. Returns nil if the body is malformed.
+    ///
+    /// Also nil when the first subframe's destination reads as an LLC/SNAP header. The A-MSDU flag is not covered by
+    /// CCMP's integrity check (unless both sides use SPP A-MSDU), so an attacker can set it on an ordinary frame and
+    /// make its LLC/SNAP header and payload parse as subframes (FragAttacks, CVE-2020-24588). This is the check
+    /// Linux and the paper recommend.
+    public static func amsduSubframes(_ body: [UInt8]) -> [(da: [UInt8], sa: [UInt8], msdu: [UInt8])]? {
+        var out: [(da: [UInt8], sa: [UInt8], msdu: [UInt8])] = []
+        var pos = 0
+        while pos < body.count {
+            guard body.count - pos >= 14 else { return nil }
+            let length = Int(body[pos + 12]) << 8 | Int(body[pos + 13])
+            let end = pos + 14 + length
+            guard end <= body.count else { return nil }
+            out.append((Array(body[pos..<(pos + 6)]), Array(body[(pos + 6)..<(pos + 12)]), Array(body[(pos + 14)..<end])))
+            pos = (end + 3) & ~3
+        }
+        guard let first = out.first, first.da != llcSnapHeader else { return nil }
+        return out
     }
 
     /// EAPOL frame (starting at the 802.1X header) from a plain data frame body, if it is one.

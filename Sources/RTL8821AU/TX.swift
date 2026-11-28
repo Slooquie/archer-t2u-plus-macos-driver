@@ -211,6 +211,12 @@ extension RTL8821AU {
         if packet.count % 512 == 0 { try pipe.writeAsync([]) }
     }
 
+    /// Wait until the USB queue for `queue` has room for another frame. Only looks at endpoints already opened
+    /// (the data endpoint is opened by the handshake), so it never changes `txPipes` from another thread.
+    public func waitForTXRoom(queue: TxQueue, timeout: TimeInterval = 2.0) {
+        txPipes[txEndpoint(for: queue)]?.waitForRoom(timeout: timeout)
+    }
+
     /// Wait until everything handed to `transmit` has been accepted by the chip's USB endpoints.
     @discardableResult
     public func flushTX(timeout: TimeInterval = 2.0) -> Bool {

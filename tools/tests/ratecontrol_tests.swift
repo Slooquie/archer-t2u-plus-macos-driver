@@ -159,5 +159,78 @@ do {
     check("summary lists a used rate", rc3.summary(label: { "r\($0)" }).contains("r15 1 ok"), rc3.summary(label: { "r\($0)" }))
 }
 
+do {
+    var rng = XorShift(s: 2026)
+    let ch = Channel(p: [idx(0): 0.8, idx(1): 0.8, idx(2): 0.8, idx(3): 0.95,
+                         idx(4): 0.3, idx(5): 0.05, idx(6): 0.05, idx(7): 0.05])
+    let rc = RateController(options: ht, startIndex: 4)
+    let r = run(rc, ch, frames: 3000, rng: &rng)
+    let best = ch.oracle(ht)
+    let achieved = Double(r.delivered) * 1500 * 8 / r.airtime
+    let oracleTP = 1500.0 * 8 / ((200 + 1500.0 * 8 / best.mbps) / ch.p[best.index]!)
+    check("steps down from a mediocre rate", rc.currentRate == idx(3) && achieved >= 0.85 * oracleTP,
+          "got \(rc.currentRate) want \(idx(3)), goodput \(achieved) vs \(oracleTP)")
+}
+
+do {
+    var rng = XorShift(s: 2027)
+    let opts = Array(ht.suffix(2))
+    let lower = opts[0].index, higher = opts[1].index
+    let rc = RateController(options: opts, startIndex: 1)
+    var ch = Channel(p: [lower: 0, higher: 1])
+    let r = run(rc, ch, frames: 60, rng: &rng)
+    // Let the measured lower rate age without another probe refreshing it.
+    let probeInterval = rc.probeInterval
+    rc.probeInterval = 2001
+    _ = run(rc, ch, frames: 1940, rng: &rng)
+    let beforeChange = rc.currentRate
+    ch.p = [lower: 0.95, higher: 0.05]
+    _ = run(rc, ch, frames: 8, rng: &rng)
+    let afterChange = rc.currentRate
+    rc.probeInterval = probeInterval
+    _ = run(rc, ch, frames: 2992, rng: &rng)
+    let best = ch.oracle(opts)
+    check("stale stats are re-measured", r.probes >= 2 && beforeChange == higher && afterChange == lower && rc.currentRate == best.index,
+          "got \(r.probes) early probes, rates \(beforeChange) before change, \(afterChange) after, \(rc.currentRate) at end, oracle \(best.index)")
+}
+
+do {
+    var rng = XorShift(s: 2028)
+    let ch = Channel(p: [idx(5): 0.6, idx(6): 1, idx(7): 0.05])
+    let rc = RateController(options: ht, startIndex: 6)
+    let frames = 3000
+    let r = run(rc, ch, frames: frames, rng: &rng)
+    let used = rc.summary(label: { "r\($0)" })
+    let probedBoth = used.contains("r\(idx(5)) ") && used.contains("r\(idx(7)) ")
+    check("down-probes are a small share", probedBoth && rc.currentRate == idx(6) && Double(r.probes) / Double(frames) < 0.15,
+          "got \(rc.currentRate) with \(r.probes) probes in \(frames) frames (\(used))")
+}
+
+do {
+    // The next rate down has been measured as hopeless by down-probes; then the current rate collapses too.
+    // Only the lowest still works, and the controller must get there past the measured dead rate.
+    var rng = XorShift(s: 2029)
+    let opts = Array(ht.prefix(3))
+    var ch = Channel(p: [opts[0].index: 0.95, opts[1].index: 0, opts[2].index: 1])
+    let rc = RateController(options: opts, startIndex: 2)
+    _ = run(rc, ch, frames: 300, rng: &rng)
+    ch.p[opts[2].index] = 0.05
+    let r = run(rc, ch, frames: 3000, rng: &rng)
+    check("collapse: steps past a hopeless lower rate", rc.currentRate == opts[0].index && r.delivered > 2500,
+          "got \(rc.currentRate), delivered \(r.delivered) of 3000")
+}
+
+do {
+    // Both rates are bad, the lower one worse: the fallback must not move onto the measured dead rate.
+    var rng = XorShift(s: 2030)
+    let opts = Array(ht.prefix(2))
+    var ch = Channel(p: [opts[0].index: 0, opts[1].index: 1])
+    let rc = RateController(options: opts, startIndex: 1)
+    _ = run(rc, ch, frames: 300, rng: &rng)
+    ch.p[opts[1].index] = 0.04
+    let r = run(rc, ch, frames: 3000, rng: &rng)
+    check("collapse: stays off a lower rate measured as dead", r.delivered > 500, "delivered \(r.delivered) of 3000")
+}
+
 print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
 exit(failures == 0 ? 0 : 1)
